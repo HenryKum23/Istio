@@ -21,8 +21,10 @@
 13. [Accessing the Kiali Dashboard](#13-accessing-the-kiali-dashboard)
 14. [Generating Traffic](#14-generating-traffic)
 15. [Verifying the Setup](#15-verifying-the-setup)
-16. [Troubleshooting](#16-troubleshooting)
-17. [Key Takeaways](#17-key-takeaways)
+16. [Canary Deployment with Virtual Services & Destination Rules](#16-canary-deployment-with-virtual-services--destination-rules)
+17. [Enforcing Strict mTLS](#17-enforcing-strict-mtls)
+18. [Troubleshooting](#18-troubleshooting)
+19. [Key Takeaways](#19-key-takeaways)
 
 ---
 
@@ -583,7 +585,349 @@ curl -s -o /dev/null -w "%{http_code}" http://$GATEWAY_URL/productpage
 
 ---
 
-## 16. Troubleshooting
+
+---
+
+## 16. Canary Deployment with Virtual Services & Destination Rules
+
+Canary deployment is a strategy where you gradually shift traffic from a stable version to a new version, allowing you to test the new version with real traffic before fully committing to it.
+
+### How it works in Istio:
+
+```
+Without Canary                    With Canary (90/10 split)
+──────────────                    ─────────────────────────
+100% traffic ──→ reviews v1       90% traffic ──→ reviews v1 (stable)
+                                  10% traffic ──→ reviews v2 (canary)
+```
+
+> **Important:** VirtualServices and DestinationRules always work together as a pair. VirtualServices define **where** traffic goes, DestinationRules define the **subsets (versions)** that traffic can go to. Without DestinationRules, VirtualServices will fail because the subsets they reference do not exist.
+
+---
+
+### Step 1 — Create DestinationRules (defines the versions/subsets)
+
+Save this as `destination-rules.yaml`:
+
+```yaml
+apiVersion: networking.istio.io/v1alpha3
+kind: DestinationRule
+metadata:
+  name: productpage
+spec:
+  host: productpage
+  subsets:
+  - name: v1
+    labels:
+      version: v1
+---
+apiVersion: networking.istio.io/v1alpha3
+kind: DestinationRule
+metadata:
+  name: reviews
+spec:
+  host: reviews
+  subsets:
+  - name: v1
+    labels:
+      version: v1
+  - name: v2
+    labels:
+      version: v2
+  - name: v3
+    labels:
+      version: v3
+---
+apiVersion: networking.istio.io/v1alpha3
+kind: DestinationRule
+metadata:
+  name: ratings
+spec:
+  host: ratings
+  subsets:
+  - name: v1
+    labels:
+      version: v1
+---
+apiVersion: networking.istio.io/v1alpha3
+kind: DestinationRule
+metadata:
+  name: details
+spec:
+  host: details
+  subsets:
+  - name: v1
+    labels:
+      version: v1
+```
+
+---
+
+### Step 2 — Create VirtualServices (defines the traffic split)
+
+Save this as `virtual-services.yaml`:
+
+```yaml
+apiVersion: networking.istio.io/v1alpha3
+kind: VirtualService
+metadata:
+  name: productpage
+spec:
+  hosts:
+  - productpage
+  http:
+  - route:
+    - destination:
+        host: productpage
+        subset: v1
+      weight: 100
+---
+apiVersion: networking.istio.io/v1alpha3
+kind: VirtualService
+metadata:
+  name: reviews
+spec:
+  hosts:
+  - reviews
+  http:
+  - route:
+    - destination:
+        host: reviews
+        subset: v1
+      weight: 90        # 90% goes to stable v1
+    - destination:
+        host: reviews
+        subset: v2
+      weight: 10        # 10% goes to canary v2
+---
+apiVersion: networking.istio.io/v1alpha3
+kind: VirtualService
+metadata:
+  name: ratings
+spec:
+  hosts:
+  - ratings
+  http:
+  - route:
+    - destination:
+        host: ratings
+        subset: v1
+      weight: 100
+---
+apiVersion: networking.istio.io/v1alpha3
+kind: VirtualService
+metadata:
+  name: details
+spec:
+  hosts:
+  - details
+  http:
+  - route:
+    - destination:
+        host: details
+        subset: v1
+      weight: 100
+```
+
+---
+
+### Step 3 — Apply both files
+
+```bash
+# Always apply DestinationRules first (VirtualServices depend on them)
+kubectl apply -f destination-rules.yaml
+kubectl apply -f virtual-services.yaml
+
+# Verify they were created
+kubectl get virtualservices
+kubectl get destinationrules
+```
+
+---
+
+### Step 4 — Generate traffic and observe in Kiali
+
+```bash
+# Send traffic to see the canary split in action
+for i in $(seq 1 100); do curl -s -o /dev/null "http://$GATEWAY_URL/productpage"; done
+```
+
+Open Kiali dashboard and navigate to **Graph → default namespace**. You will see traffic flowing to both `reviews v1` and `reviews v2` at the configured ratio.
+
+---
+
+### Step 5 — Gradually increase canary traffic
+
+As confidence in the new version grows, increase the weight incrementally:
+
+```yaml
+# Phase 1 — initial canary (low risk)
+weight: 90   # v1 stable
+weight: 10   # v2 canary
+
+# Phase 2 — increase if stable
+weight: 70   # v1
+weight: 30   # v2
+
+# Phase 3 — majority on new version
+weight: 10   # v1
+weight: 90   # v2
+
+# Phase 4 — complete migration
+weight: 0    # v1
+weight: 100  # v2
+```
+
+Update and reapply the VirtualService each time:
+
+```bash
+kubectl apply -f virtual-services.yaml
+```
+
+---
+
+### Step 6 — Clean up after practice
+
+```bash
+kubectl delete -f virtual-services.yaml
+kubectl delete -f destination-rules.yaml
+```
+
+---
+
+## 17. Enforcing Strict mTLS
+
+By default, Istio runs in **PERMISSIVE** mode — meaning it can do mTLS but also accepts plain text traffic. This allows a gradual migration but is not fully secure. **STRICT** mode rejects any unencrypted traffic entirely.
+
+### PERMISSIVE vs STRICT:
+
+```
+PERMISSIVE (default)
+────────────────────
+Service with sidecar    ──→ mTLS      ──→ ✅ accepted
+Service without sidecar ──→ plain text ──→ ✅ also accepted (not secure!)
+
+STRICT (enforced)
+─────────────────
+Service with sidecar    ──→ mTLS      ──→ ✅ accepted
+Service without sidecar ──→ plain text ──→ ❌ REJECTED
+```
+
+| Mode | mTLS in Place | Plain Text Allowed | Fully Secure |
+|---|---|---|---|
+| `PERMISSIVE` | ✅ Yes | ✅ Yes | ❌ No |
+| `STRICT` | ✅ Yes | ❌ No | ✅ Yes |
+
+> **Think of it this way** — PERMISSIVE is having a lock on the door but leaving it unlocked. STRICT is actually locking the door and turning away anyone without the right key.
+
+---
+
+### Step 1 — Check current mTLS mode
+
+```bash
+kubectl get peerauthentication --all-namespaces
+# If nothing is returned, Istio is running in PERMISSIVE mode (default)
+```
+
+---
+
+### Step 2 — Verify plain text is currently accepted (PERMISSIVE)
+
+```bash
+# Run a test pod without a sidecar and try to reach a service
+kubectl run test-pod --image=curlimages/curl --restart=Never --   curl -s http://productpage:9080/productpage
+# In PERMISSIVE mode this succeeds ✅
+```
+
+---
+
+### Step 3 — Apply STRICT mTLS across the entire mesh
+
+Save this as `strict-mtls.yaml`:
+
+```yaml
+apiVersion: security.istio.io/v1beta1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: istio-system
+spec:
+  mtls:
+    mode: STRICT
+```
+
+Apply it:
+
+```bash
+kubectl apply -f strict-mtls.yaml
+```
+
+> Setting this in the `istio-system` namespace applies STRICT mTLS **mesh-wide** — covering every service in every namespace.
+
+---
+
+### Step 4 — Verify STRICT mode is active
+
+```bash
+kubectl get peerauthentication -n istio-system
+```
+
+Output:
+```
+NAME      MODE     AGE
+default   STRICT   10s   ← strict mTLS is now enforced ✅
+```
+
+---
+
+### Step 5 — Confirm plain text is now rejected
+
+```bash
+# Same test pod without a sidecar — should now be rejected
+kubectl run test-pod --image=curlimages/curl --restart=Never --   curl -s http://productpage:9080/productpage
+# In STRICT mode this fails ❌ — connection refused
+```
+
+---
+
+### Step 6 — Verify mTLS is working between services
+
+```bash
+# Check mTLS status across the mesh
+istioctl x describe pod <pod-name>
+
+# Check injection status in namespace
+istioctl x check-injection -n default
+```
+
+---
+
+### Step 7 — Apply STRICT mTLS to a single namespace only (optional)
+
+If you want to enforce STRICT mode only in one namespace instead of mesh-wide:
+
+```yaml
+apiVersion: security.istio.io/v1beta1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: default      # applies only to the default namespace
+spec:
+  mtls:
+    mode: STRICT
+```
+
+---
+
+### Step 8 — Clean up after practice
+
+```bash
+kubectl delete -f strict-mtls.yaml
+```
+
+---
+
+## 18. Troubleshooting
 
 ### Pods show 1/1 instead of 2/2
 The sidecar was not injected. Check the namespace label:
@@ -622,7 +966,7 @@ kubectl delete pod -l app=kiali -n istio-system
 
 ---
 
-## 17. Key Takeaways
+## 19. Key Takeaways
 
 ```
 istioctl binary      ──→  runs on your LOCAL machine
